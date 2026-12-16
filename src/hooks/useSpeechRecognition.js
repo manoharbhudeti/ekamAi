@@ -1,0 +1,330 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+function getSpeechRecognitionCtor() {
+  if (typeof window === 'undefined') return null;
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function formatMMSS(totalSeconds) {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+}
+
+export function useSpeechRecognition({ onFinalTranscript }) {
+  const [isSupported, setIsSupported] = useState(() => Boolean(getSpeechRecognitionCtor()));
+  const [isListening, setIsListening] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState('');
+  const [liveInterimOnly, setLiveInterimOnly] = useState('');
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [transcriptSegments, setTranscriptSegments] = useState([]);
+  const [notice, setNotice] = useState(null);
+  const [permissionDenied, setPermissionDenied] = useState(false);
+
+  const recognitionRef = useRef(null);
+  const shouldKeepListeningRef = useRef(false);
+  const discardOnStopRef = useRef(false);
+  const restartTimerRef = useRef(null);
+  const restartFailuresRef = useRef(0);
+  const finalBufferRef = useRef('');
+  const latestInterimRef = useRef('');
+  const sessionStartMsRef = useRef(0);
+  const onFinalRef = useRef(onFinalTranscript);
+
+  useEffect(() => {
+    onFinalRef.current = onFinalTranscript;
+  }, [onFinalTranscript]);
+
+  useEffect(() => {
+    if (!isListening) {
+      setElapsedSeconds(0);
+      return;
+    }
+
+    const startedAt = sessionStartMsRef.current || Date.now();
+    const interval = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+
+    return () => window.clearInterval(interval);
+  }, [isListening]);
+
+  const clearRestartTimer = useCallback(() => {
+    if (restartTimerRef.current) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+  }, []);
+
+  const appendSegment = useCallback((text) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const secs = sessionStartMsRef.current
+      ? Math.max(0, Math.floor((Date.now() - sessionStartMsRef.current) / 1000))
+      : 0;
+    setTranscriptSegments((prev) => [
+      ...prev,
+      {
+        id: `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        time: formatMMSS(secs),
+        text: clean,
+      },
+    ]);
+  }, []);
+
+  const flushTranscript = useCallback(() => {
+    const combined = [finalBufferRef.current, latestInterimRef.current]
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+
+    if (latestInterimRef.current.trim() && !discardOnStopRef.current) {
+      appendSegment(latestInterimRef.current);
+    }
+
+    finalBufferRef.current = '';
+    latestInterimRef.current = '';
+    setInterimTranscript('');
+    setLiveInterimOnly('');
+
+    if (combined && !discardOnStopRef.current) {
+      onFinalRef.current?.(combined);
+    }
+    discardOnStopRef.current = false;
+  }, [appendSegment]);
+
+  useEffect(() => {
+    const supported = Boolean(getSpeechRecognitionCtor());
+    setIsSupported(supported);
+    if (!supported) {
+      setNotice(
+        'Voice input is unavailable in this browser. Type your question below anytime.'
+      );
+    }
+
+    return () => {
+      shouldKeepListeningRef.current = false;
+      discardOnStopRef.current = true;
+      clearRestartTimer();
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // Ignore cleanup errors
+        }
+        recognitionRef.current = null;
+      }
+    };
+  }, [clearRestartTimer]);
+
+  const launchRecognitionSession = useCallback(() => {
+    const SpeechRecognitionCtor = getSpeechRecognitionCtor();
+    if (!SpeechRecognitionCtor || !shouldKeepListeningRef.current) {
+      setIsListening(false);
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecognitionCtor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+      recognition.lang = navigator.language || 'en-US';
+
+      recognition.onstart = () => {
+        restartFailuresRef.current = 0;
+        setIsListening(true);
+        setPermissionDenied(false);
+      };
+
+      recognition.onresult = (event) => {
+        let interim = '';
+        let finalChunk = '';
+
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const result = event.results[i];
+          const transcript = result[0]?.transcript || '';
+          if (result.isFinal) {
+            finalChunk = `${finalChunk} ${transcript}`.trim();
+          }
+        }
+
+        for (let i = 0; i < event.results.length; i++) {
+          const result = event.results[i];
+          if (!result.isFinal) {
+            interim = `${interim} ${result[0]?.transcript || ''}`.trim();
+          }
+        }
+
+        if (finalChunk) {
+          finalBufferRef.current = `${finalBufferRef.current} ${finalChunk}`.trim();
+          appendSegment(finalChunk);
+        }
+        latestInterimRef.current = interim;
+        setLiveInterimOnly(interim);
+
+        const fullLive = [finalBufferRef.current, interim].filter(Boolean).join(' ').trim();
+        setInterimTranscript(fullLive);
+      };
+
+      recognition.onerror = (event) => {
+        const code = event?.error;
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          shouldKeepListeningRef.current = false;
+          setPermissionDenied(true);
+          setNotice(
+            'Microphone access was denied. Enable mic permission in browser settings or type below.'
+          );
+        } else if (code === 'audio-capture') {
+          shouldKeepListeningRef.current = false;
+          setNotice('No microphone was found. You can still type your question below.');
+        } else if (code === 'network') {
+          shouldKeepListeningRef.current = false;
+          setNotice('Speech recognition needs an internet connection. Try typing below.');
+        } else if (code === 'no-speech' || code === 'aborted') {
+          // Keep session alive when browser pauses on silence until user turns mic off.
+        } else if (!shouldKeepListeningRef.current) {
+          setNotice('Voice capture stopped unexpectedly. You can type below or try again.');
+        }
+      };
+
+      recognition.onend = () => {
+        recognitionRef.current = null;
+
+        if (latestInterimRef.current) {
+          const trailing = latestInterimRef.current.trim();
+          finalBufferRef.current = `${finalBufferRef.current} ${trailing}`.trim();
+          if (shouldKeepListeningRef.current && trailing) {
+            appendSegment(trailing);
+          }
+          latestInterimRef.current = '';
+          setLiveInterimOnly('');
+        }
+
+        if (shouldKeepListeningRef.current) {
+          clearRestartTimer();
+          restartTimerRef.current = window.setTimeout(() => {
+            if (shouldKeepListeningRef.current) {
+              launchRecognitionSession();
+            }
+          }, 150);
+          return;
+        }
+
+        setIsListening(false);
+        flushTranscript();
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch {
+      restartFailuresRef.current += 1;
+      if (shouldKeepListeningRef.current && restartFailuresRef.current <= 3) {
+        clearRestartTimer();
+        restartTimerRef.current = window.setTimeout(() => {
+          if (shouldKeepListeningRef.current) {
+            launchRecognitionSession();
+          }
+        }, 300);
+        return;
+      }
+
+      shouldKeepListeningRef.current = false;
+      setIsListening(false);
+      flushTranscript();
+      setNotice(
+        'Could not continue voice recognition in this browser. Type your question below.'
+      );
+    }
+  }, [appendSegment, clearRestartTimer, flushTranscript]);
+
+  const stopListening = useCallback(
+    ({ discard = false } = {}) => {
+      shouldKeepListeningRef.current = false;
+      discardOnStopRef.current = discard;
+      clearRestartTimer();
+
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          recognitionRef.current = null;
+          setIsListening(false);
+          flushTranscript();
+        }
+      } else {
+        setIsListening(false);
+        flushTranscript();
+      }
+    },
+    [clearRestartTimer, flushTranscript]
+  );
+
+  const startListening = useCallback(() => {
+    const SpeechRecognitionCtor = getSpeechRecognitionCtor();
+    if (!SpeechRecognitionCtor) {
+      setIsSupported(false);
+      setNotice(
+        'Voice input is unavailable in this browser. Type your question below anytime.'
+      );
+      return;
+    }
+
+    if (isListening || shouldKeepListeningRef.current) {
+      stopListening();
+      return;
+    }
+
+    setNotice(null);
+    setInterimTranscript('');
+    setLiveInterimOnly('');
+    finalBufferRef.current = '';
+    latestInterimRef.current = '';
+    discardOnStopRef.current = false;
+    restartFailuresRef.current = 0;
+    if (!sessionStartMsRef.current) {
+      sessionStartMsRef.current = Date.now();
+    }
+    shouldKeepListeningRef.current = true;
+    setIsListening(true);
+
+    launchRecognitionSession();
+  }, [isListening, launchRecognitionSession, stopListening]);
+
+  const clearTranscript = useCallback(() => {
+    setTranscriptSegments([]);
+    sessionStartMsRef.current = isListening ? Date.now() : 0;
+  }, [isListening]);
+
+  const dismissNotice = useCallback(() => {
+    setNotice(null);
+  }, []);
+
+  const showFallbackNotice = useCallback(() => {
+    if (permissionDenied) {
+      setNotice(
+        'Microphone access was denied. Enable mic permission in browser settings or type below.'
+      );
+    } else if (!isSupported) {
+      setNotice(
+        'Voice input is unavailable in this browser. Type your question below anytime.'
+      );
+    }
+  }, [isSupported, permissionDenied]);
+
+  return {
+    isSupported,
+    isListening,
+    interimTranscript,
+    liveInterimOnly,
+    elapsedSeconds,
+    transcriptSegments,
+    notice,
+    permissionDenied,
+    startListening,
+    stopListening,
+    clearTranscript,
+    dismissNotice,
+    showFallbackNotice,
+  };
+}
