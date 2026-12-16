@@ -110,10 +110,10 @@ function formatClockTime(date = new Date()) {
 }
 
 function getInitialTheme() {
-  if (typeof window === 'undefined') return 'light';
+  if (typeof window === 'undefined') return 'dark';
   const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
   if (saved === 'light' || saved === 'dark') return saved;
-  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  return 'dark';
 }
 
 function getInitialPrefs() {
@@ -162,7 +162,6 @@ export default function App() {
   const [transcriptQuery, setTranscriptQuery] = useState('');
   const [attachedContext, setAttachedContext] = useState(null);
   const [contextDismissed, setContextDismissed] = useState(false);
-  const [copiedMsgId, setCopiedMsgId] = useState(null);
   const [exportStatus, setExportStatus] = useState('Export notes');
   const [lastLatencyMs, setLastLatencyMs] = useState(null);
 
@@ -196,7 +195,7 @@ export default function App() {
     window.localStorage.setItem(THEME_STORAGE_KEY, theme);
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
-      metaTheme.setAttribute('content', theme === 'dark' ? '#101413' : '#F7FAF8');
+      metaTheme.setAttribute('content', theme === 'dark' ? '#000000' : '#F7FAF8');
     }
   }, [theme]);
 
@@ -554,16 +553,6 @@ export default function App() {
     setIsDrawerOpen(false);
   };
 
-  const handleCopyMessage = async (msg) => {
-    try {
-      await navigator.clipboard.writeText(msg.content);
-      setCopiedMsgId(msg.id);
-      setTimeout(() => setCopiedMsgId(null), 1500);
-    } catch {
-      // Ignore clipboard failures
-    }
-  };
-
   const handleExportNotes = async () => {
     if (messages.length === 0 && transcriptSegments.length === 0) return;
 
@@ -913,20 +902,6 @@ export default function App() {
                         <span />
                         <span />
                       </div>
-                    )}
-
-                    {msg.content && !isAssistantStreaming && (
-                      <footer className="vv-ai-footer">
-                        <button
-                          type="button"
-                          className="vv-copy-pill"
-                          onClick={() => handleCopyMessage(msg)}
-                        >
-                          <MaterialIcon name="content_copy" className="icon-14" />
-                          <span>{copiedMsgId === msg.id ? 'Copied' : 'Copy answer'}</span>
-                        </button>
-                        <span className="vv-meta-time">Text response</span>
-                      </footer>
                     )}
                   </article>
                 );
