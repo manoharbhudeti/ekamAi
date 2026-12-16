@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 const SILENCE_AUTO_SEND_MS = 3000;
+const MAX_TRANSCRIPT_SEGMENTS = 200;
+const MIN_AUTO_SEND_CHARS = 6;
 
 function getSpeechRecognitionCtor() {
   if (typeof window === 'undefined') return null;
@@ -57,7 +59,33 @@ export function useSpeechRecognition({ onFinalTranscript, autoSendOnSilence = tr
       setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
     }, 1000);
 
-    return () => window.clearInterval(interval);
+    let wakeLock = null;
+    const requestWakeLock = async () => {
+      try {
+        if ('wakeLock' in navigator && document.visibilityState === 'visible') {
+          wakeLock = await navigator.wakeLock.request('screen');
+        }
+      } catch {
+        // Wake Lock is optional and unsupported in some browsers
+      }
+    };
+    requestWakeLock();
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && shouldKeepListeningRef.current) {
+        requestWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (wakeLock) {
+        wakeLock.release().catch(() => {});
+        wakeLock = null;
+      }
+    };
   }, [isListening]);
 
   const clearRestartTimer = useCallback(() => {
@@ -81,7 +109,7 @@ export function useSpeechRecognition({ onFinalTranscript, autoSendOnSilence = tr
       ? Math.max(0, Math.floor((Date.now() - sessionStartMsRef.current) / 1000))
       : 0;
     setTranscriptSegments((prev) => [
-      ...prev,
+      ...prev.slice(-(MAX_TRANSCRIPT_SEGMENTS - 1)),
       {
         id: `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         time: formatMMSS(secs),
@@ -131,10 +159,23 @@ export function useSpeechRecognition({ onFinalTranscript, autoSendOnSilence = tr
       silenceTimerRef.current = null;
       if (!shouldKeepListeningRef.current || !autoSendSilenceRef.current) return;
 
-      const hasPending =
-        pendingFinalRef.current.trim().length > 0 ||
-        latestInterimRef.current.trim().length > 0;
-      if (!hasPending) return;
+      const combined = [pendingFinalRef.current, latestInterimRef.current]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      if (!combined) return;
+
+      // Ignore tiny 1-word filler sounds like "uh" or "ok" during long live sessions.
+      const wordCount = combined.split(/\s+/).filter(Boolean).length;
+      if (combined.length < MIN_AUTO_SEND_CHARS && wordCount < 2) {
+        pendingFinalRef.current = '';
+        latestInterimRef.current = '';
+        lastLiveTextRef.current = '';
+        setInterimTranscript('');
+        setLiveInterimOnly('');
+        sessionFlushedIndexRef.current = lastSeenResultsLengthRef.current;
+        return;
+      }
 
       flushUtterance({ resetSessionBuffer: true });
 
@@ -301,13 +342,14 @@ export function useSpeechRecognition({ onFinalTranscript, autoSendOnSilence = tr
       recognition.start();
     } catch {
       restartFailuresRef.current += 1;
-      if (shouldKeepListeningRef.current && restartFailuresRef.current <= 3) {
+      if (shouldKeepListeningRef.current && restartFailuresRef.current <= 8) {
+        const backoffMs = Math.min(250 * 2 ** (restartFailuresRef.current - 1), 3000);
         clearRestartTimer();
         restartTimerRef.current = window.setTimeout(() => {
           if (shouldKeepListeningRef.current) {
             launchRecognitionSession();
           }
-        }, 250);
+        }, backoffMs);
         return;
       }
 

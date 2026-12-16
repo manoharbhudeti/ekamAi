@@ -465,7 +465,8 @@ export default function App() {
   const activeTranscriptText = useMemo(() => {
     if (attachedContext?.text) return attachedContext.text;
     if (!contextDismissed && transcriptSegments.length > 0) {
-      return transcriptSegments.map((s) => `[${s.time}] ${s.text}`).join('\n');
+      const joined = transcriptSegments.map((s) => `[${s.time}] ${s.text}`).join('\n');
+      return joined.length > 4000 ? joined.slice(-4000) : joined;
     }
     return '';
   }, [attachedContext, contextDismissed, transcriptSegments]);
