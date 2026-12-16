@@ -377,9 +377,13 @@ export default function App() {
   }, []);
 
   const sendMessageText = useCallback(
-    (rawText, { title, contextText } = {}) => {
+    (rawText, { title, contextText, interrupt = false } = {}) => {
       const trimmed = rawText.trim();
-      if (!trimmed || isStreamingRef.current) return;
+      if (!trimmed) return;
+      if (isStreamingRef.current) {
+        if (!interrupt) return;
+        abortControllerRef.current?.abort();
+      }
 
       const apiContent = contextText
         ? `Transcript context:\n"${contextText}"\n\nRequest: ${trimmed}`
@@ -423,8 +427,8 @@ export default function App() {
       const clean = transcript.trim();
       if (!clean) return;
 
-      if (autoSendVoice && !isStreamingRef.current && !inputRef.current.trim()) {
-        sendMessageText(clean);
+      if (autoSendVoice && !inputRef.current.trim()) {
+        sendMessageText(clean, { interrupt: true });
       } else {
         setInput((prev) => (prev.trim() ? `${prev.trim()} ${clean}` : clean));
         textareaRef.current?.focus();
@@ -449,6 +453,7 @@ export default function App() {
     showFallbackNotice,
   } = useSpeechRecognition({
     onFinalTranscript: handleFinalVoiceTranscript,
+    autoSendOnSilence: autoSendVoice,
   });
 
   useEffect(() => {
@@ -997,6 +1002,7 @@ export default function App() {
                       </div>
                       <span className="vv-mono-badge">
                         Listening · {formatDuration(elapsedSeconds)}
+                        {autoSendVoice ? ' · 3s auto-send' : ''}
                       </span>
                     </div>
                   )}
@@ -1006,7 +1012,9 @@ export default function App() {
               {isListening && (
                 <div className="vv-live-preview">
                   {interimTranscript ||
-                    'Speak freely — mic stays on until you tap Stop live mic.'}
+                    (autoSendVoice
+                      ? 'Speak freely — auto-sends after 3s pause while mic stays on.'
+                      : 'Speak freely — mic stays on until you tap Stop live mic.')}
                 </div>
               )}
 
@@ -1076,7 +1084,7 @@ export default function App() {
                         checked={autoSendVoice}
                         onChange={(e) => setAutoSendVoice(e.target.checked)}
                       />
-                      <span>Auto-send</span>
+                      <span>Auto-send (3s)</span>
                     </label>
                   )}
                 </div>

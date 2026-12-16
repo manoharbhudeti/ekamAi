@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+const SILENCE_AUTO_SEND_MS = 3000;
+
 function getSpeechRecognitionCtor() {
   if (typeof window === 'undefined') return null;
   return window.SpeechRecognition || window.webkitSpeechRecognition || null;
@@ -11,7 +13,7 @@ function formatMMSS(totalSeconds) {
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 }
 
-export function useSpeechRecognition({ onFinalTranscript }) {
+export function useSpeechRecognition({ onFinalTranscript, autoSendOnSilence = true }) {
   const [isSupported, setIsSupported] = useState(() => Boolean(getSpeechRecognitionCtor()));
   const [isListening, setIsListening] = useState(false);
   const [interimTranscript, setInterimTranscript] = useState('');
@@ -25,15 +27,24 @@ export function useSpeechRecognition({ onFinalTranscript }) {
   const shouldKeepListeningRef = useRef(false);
   const discardOnStopRef = useRef(false);
   const restartTimerRef = useRef(null);
+  const silenceTimerRef = useRef(null);
   const restartFailuresRef = useRef(0);
-  const finalBufferRef = useRef('');
+  const pendingFinalRef = useRef('');
   const latestInterimRef = useRef('');
+  const lastLiveTextRef = useRef('');
+  const sessionFlushedIndexRef = useRef(0);
+  const lastSeenResultsLengthRef = useRef(0);
   const sessionStartMsRef = useRef(0);
   const onFinalRef = useRef(onFinalTranscript);
+  const autoSendSilenceRef = useRef(autoSendOnSilence);
 
   useEffect(() => {
     onFinalRef.current = onFinalTranscript;
   }, [onFinalTranscript]);
+
+  useEffect(() => {
+    autoSendSilenceRef.current = autoSendOnSilence;
+  }, [autoSendOnSilence]);
 
   useEffect(() => {
     if (!isListening) {
@@ -56,6 +67,13 @@ export function useSpeechRecognition({ onFinalTranscript }) {
     }
   }, []);
 
+  const clearSilenceTimer = useCallback(() => {
+    if (silenceTimerRef.current) {
+      window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+  }, []);
+
   const appendSegment = useCallback((text) => {
     const clean = text.trim();
     if (!clean) return;
@@ -72,26 +90,64 @@ export function useSpeechRecognition({ onFinalTranscript }) {
     ]);
   }, []);
 
-  const flushTranscript = useCallback(() => {
-    const combined = [finalBufferRef.current, latestInterimRef.current]
-      .filter(Boolean)
-      .join(' ')
-      .trim();
+  const flushUtterance = useCallback(
+    ({ resetSessionBuffer = false } = {}) => {
+      clearSilenceTimer();
+      const combined = [pendingFinalRef.current, latestInterimRef.current]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
 
-    if (latestInterimRef.current.trim() && !discardOnStopRef.current) {
-      appendSegment(latestInterimRef.current);
-    }
+      if (latestInterimRef.current.trim() && !discardOnStopRef.current) {
+        appendSegment(latestInterimRef.current);
+      }
 
-    finalBufferRef.current = '';
-    latestInterimRef.current = '';
-    setInterimTranscript('');
-    setLiveInterimOnly('');
+      pendingFinalRef.current = '';
+      latestInterimRef.current = '';
+      lastLiveTextRef.current = '';
+      setInterimTranscript('');
+      setLiveInterimOnly('');
 
-    if (combined && !discardOnStopRef.current) {
-      onFinalRef.current?.(combined);
-    }
-    discardOnStopRef.current = false;
-  }, [appendSegment]);
+      if (resetSessionBuffer) {
+        sessionFlushedIndexRef.current = lastSeenResultsLengthRef.current;
+      }
+
+      if (combined && !discardOnStopRef.current) {
+        onFinalRef.current?.(combined);
+      }
+
+      if (!shouldKeepListeningRef.current) {
+        discardOnStopRef.current = false;
+      }
+    },
+    [appendSegment, clearSilenceTimer]
+  );
+
+  const scheduleSilenceAutoSend = useCallback(() => {
+    clearSilenceTimer();
+    if (!autoSendSilenceRef.current || !shouldKeepListeningRef.current) return;
+
+    silenceTimerRef.current = window.setTimeout(() => {
+      silenceTimerRef.current = null;
+      if (!shouldKeepListeningRef.current || !autoSendSilenceRef.current) return;
+
+      const hasPending =
+        pendingFinalRef.current.trim().length > 0 ||
+        latestInterimRef.current.trim().length > 0;
+      if (!hasPending) return;
+
+      flushUtterance({ resetSessionBuffer: true });
+
+      // Reset the underlying SpeechRecognition buffer cleanly while staying active.
+      if (recognitionRef.current && shouldKeepListeningRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore stop errors during cycle reset
+        }
+      }
+    }, SILENCE_AUTO_SEND_MS);
+  }, [clearSilenceTimer, flushUtterance]);
 
   useEffect(() => {
     const supported = Boolean(getSpeechRecognitionCtor());
@@ -106,6 +162,7 @@ export function useSpeechRecognition({ onFinalTranscript }) {
       shouldKeepListeningRef.current = false;
       discardOnStopRef.current = true;
       clearRestartTimer();
+      clearSilenceTimer();
       if (recognitionRef.current) {
         try {
           recognitionRef.current.abort();
@@ -115,7 +172,7 @@ export function useSpeechRecognition({ onFinalTranscript }) {
         recognitionRef.current = null;
       }
     };
-  }, [clearRestartTimer]);
+  }, [clearRestartTimer, clearSilenceTimer]);
 
   const launchRecognitionSession = useCallback(() => {
     const SpeechRecognitionCtor = getSpeechRecognitionCtor();
@@ -123,6 +180,9 @@ export function useSpeechRecognition({ onFinalTranscript }) {
       setIsListening(false);
       return;
     }
+
+    sessionFlushedIndexRef.current = 0;
+    lastSeenResultsLengthRef.current = 0;
 
     try {
       const recognition = new SpeechRecognitionCtor();
@@ -138,18 +198,20 @@ export function useSpeechRecognition({ onFinalTranscript }) {
       };
 
       recognition.onresult = (event) => {
+        lastSeenResultsLengthRef.current = event.results.length;
+        const startIdx = Math.max(event.resultIndex, sessionFlushedIndexRef.current);
+
         let interim = '';
         let finalChunk = '';
 
-        for (let i = event.resultIndex; i < event.results.length; i++) {
+        for (let i = startIdx; i < event.results.length; i++) {
           const result = event.results[i];
-          const transcript = result[0]?.transcript || '';
           if (result.isFinal) {
-            finalChunk = `${finalChunk} ${transcript}`.trim();
+            finalChunk = `${finalChunk} ${result[0]?.transcript || ''}`.trim();
           }
         }
 
-        for (let i = 0; i < event.results.length; i++) {
+        for (let i = sessionFlushedIndexRef.current; i < event.results.length; i++) {
           const result = event.results[i];
           if (!result.isFinal) {
             interim = `${interim} ${result[0]?.transcript || ''}`.trim();
@@ -157,29 +219,40 @@ export function useSpeechRecognition({ onFinalTranscript }) {
         }
 
         if (finalChunk) {
-          finalBufferRef.current = `${finalBufferRef.current} ${finalChunk}`.trim();
+          pendingFinalRef.current = `${pendingFinalRef.current} ${finalChunk}`.trim();
           appendSegment(finalChunk);
         }
         latestInterimRef.current = interim;
         setLiveInterimOnly(interim);
 
-        const fullLive = [finalBufferRef.current, interim].filter(Boolean).join(' ').trim();
+        const fullLive = [pendingFinalRef.current, interim].filter(Boolean).join(' ').trim();
         setInterimTranscript(fullLive);
+
+        if (fullLive && fullLive !== lastLiveTextRef.current) {
+          lastLiveTextRef.current = fullLive;
+          scheduleSilenceAutoSend();
+        } else if (!fullLive) {
+          lastLiveTextRef.current = '';
+          clearSilenceTimer();
+        }
       };
 
       recognition.onerror = (event) => {
         const code = event?.error;
         if (code === 'not-allowed' || code === 'service-not-allowed') {
           shouldKeepListeningRef.current = false;
+          clearSilenceTimer();
           setPermissionDenied(true);
           setNotice(
             'Microphone access was denied. Enable mic permission in browser settings or type below.'
           );
         } else if (code === 'audio-capture') {
           shouldKeepListeningRef.current = false;
+          clearSilenceTimer();
           setNotice('No microphone was found. You can still type your question below.');
         } else if (code === 'network') {
           shouldKeepListeningRef.current = false;
+          clearSilenceTimer();
           setNotice('Speech recognition needs an internet connection. Try typing below.');
         } else if (code === 'no-speech' || code === 'aborted') {
           // Keep session alive when browser pauses on silence until user turns mic off.
@@ -190,10 +263,12 @@ export function useSpeechRecognition({ onFinalTranscript }) {
 
       recognition.onend = () => {
         recognitionRef.current = null;
+        sessionFlushedIndexRef.current = 0;
+        lastSeenResultsLengthRef.current = 0;
 
         if (latestInterimRef.current) {
           const trailing = latestInterimRef.current.trim();
-          finalBufferRef.current = `${finalBufferRef.current} ${trailing}`.trim();
+          pendingFinalRef.current = `${pendingFinalRef.current} ${trailing}`.trim();
           if (shouldKeepListeningRef.current && trailing) {
             appendSegment(trailing);
           }
@@ -202,17 +277,24 @@ export function useSpeechRecognition({ onFinalTranscript }) {
         }
 
         if (shouldKeepListeningRef.current) {
+          if (
+            (pendingFinalRef.current.trim() || latestInterimRef.current.trim()) &&
+            !silenceTimerRef.current
+          ) {
+            scheduleSilenceAutoSend();
+          }
+
           clearRestartTimer();
           restartTimerRef.current = window.setTimeout(() => {
             if (shouldKeepListeningRef.current) {
               launchRecognitionSession();
             }
-          }, 150);
+          }, 100);
           return;
         }
 
         setIsListening(false);
-        flushTranscript();
+        flushUtterance();
       };
 
       recognitionRef.current = recognition;
@@ -225,24 +307,25 @@ export function useSpeechRecognition({ onFinalTranscript }) {
           if (shouldKeepListeningRef.current) {
             launchRecognitionSession();
           }
-        }, 300);
+        }, 250);
         return;
       }
 
       shouldKeepListeningRef.current = false;
       setIsListening(false);
-      flushTranscript();
+      flushUtterance();
       setNotice(
         'Could not continue voice recognition in this browser. Type your question below.'
       );
     }
-  }, [appendSegment, clearRestartTimer, flushTranscript]);
+  }, [appendSegment, clearRestartTimer, clearSilenceTimer, flushUtterance, scheduleSilenceAutoSend]);
 
   const stopListening = useCallback(
     ({ discard = false } = {}) => {
       shouldKeepListeningRef.current = false;
       discardOnStopRef.current = discard;
       clearRestartTimer();
+      clearSilenceTimer();
 
       if (recognitionRef.current) {
         try {
@@ -250,14 +333,14 @@ export function useSpeechRecognition({ onFinalTranscript }) {
         } catch {
           recognitionRef.current = null;
           setIsListening(false);
-          flushTranscript();
+          flushUtterance();
         }
       } else {
         setIsListening(false);
-        flushTranscript();
+        flushUtterance();
       }
     },
-    [clearRestartTimer, flushTranscript]
+    [clearRestartTimer, clearSilenceTimer, flushUtterance]
   );
 
   const startListening = useCallback(() => {
@@ -278,8 +361,9 @@ export function useSpeechRecognition({ onFinalTranscript }) {
     setNotice(null);
     setInterimTranscript('');
     setLiveInterimOnly('');
-    finalBufferRef.current = '';
+    pendingFinalRef.current = '';
     latestInterimRef.current = '';
+    lastLiveTextRef.current = '';
     discardOnStopRef.current = false;
     restartFailuresRef.current = 0;
     if (!sessionStartMsRef.current) {
